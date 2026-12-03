@@ -14,10 +14,10 @@
 //!   during automatic translation.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use thiserror::Error;
 use tracing::warn;
@@ -82,6 +82,18 @@ pub struct I18nConfig {
     pub api_key: Option<String>,
     /// HTTP timeout in milliseconds for automatic translation calls (default: `3000`).
     pub timeout_ms: u64,
+    /// Locales to pre-translate in batch in the background on plugin startup
+    /// (e.g. `["pt_br", "es_es"]`) so every player gets instant 0ms translations.
+    #[serde(default = "default_preload_locales")]
+    pub preload_locales: Vec<String>,
+    /// When `false` (default), runtime cache misses NEVER block the game thread —
+    /// they return the fallback immediately and populate the cache asynchronously in the background.
+    #[serde(default)]
+    pub block_on_cache_miss: bool,
+}
+
+fn default_preload_locales() -> Vec<String> {
+    vec!["pt_br".to_string(), "es_es".to_string()]
 }
 
 impl Default for I18nConfig {
@@ -97,6 +109,8 @@ impl Default for I18nConfig {
             endpoint: None,
             api_key: None,
             timeout_ms: 3000,
+            preload_locales: default_preload_locales(),
+            block_on_cache_miss: false,
         }
     }
 }
@@ -371,6 +385,7 @@ pub struct Translator {
     config: I18nConfig,
     lang_dir: PathBuf,
     catalogs: Arc<RwLock<HashMap<String, BTreeMap<String, String>>>>,
+    in_flight: Arc<Mutex<HashSet<(String, String)>>>,
     provider: Arc<dyn TranslationProvider>,
 }
 
@@ -416,6 +431,7 @@ impl Translator {
             config: normalized,
             lang_dir,
             catalogs: Arc::new(RwLock::new(HashMap::new())),
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
             provider,
         };
 
@@ -552,14 +568,111 @@ impl Translator {
         keys
     }
 
+    /// Pre-translates all `phrases` for every configured `preload_locales` in a background
+    /// thread using batched HTTP requests (1 request per language!) and persists each complete
+    /// catalog to `<lang_dir>/<locale>.toml`. Never blocks server startup or game ticks!
+    pub fn warm_up_background(&self, phrases: &[&str]) {
+        if !self.config.enabled
+            || !self.config.auto_translate
+            || self.provider.provider_name() == "none"
+            || self.config.preload_locales.is_empty()
+            || phrases.is_empty()
+        {
+            return;
+        }
+        let translator = self.clone();
+        let owned_phrases: Vec<String> = phrases.iter().map(|s| (*s).to_string()).collect();
+        let locales = self.config.preload_locales.clone();
+        std::thread::spawn(move || {
+            translator.warm_up_locales_sync(&locales, &owned_phrases);
+        });
+    }
+
+    /// Synchronously pre-translates missing `phrases` for `locales` in batches and persists
+    /// them to `<lang_dir>/<locale>.toml`.
+    pub fn warm_up_locales_sync(&self, locales: &[String], phrases: &[String]) {
+        if !self.config.enabled
+            || !self.config.auto_translate
+            || self.provider.provider_name() == "none"
+        {
+            return;
+        }
+        let src_lang = base_language(&self.config.fallback_locale).to_string();
+
+        for raw_locale in locales {
+            let locale = normalize_locale(raw_locale);
+            if locale.is_empty() {
+                continue;
+            }
+            let dst_lang = base_language(&locale);
+            if dst_lang == src_lang {
+                continue;
+            }
+
+            let missing: Vec<&String> = phrases
+                .iter()
+                .filter(|p| !p.is_empty() && self.lookup_locale(&locale, p).is_none())
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+
+            // Translate in chunks of up to 12 lines per HTTP call so startup warmup finishes fast.
+            let mut newly_translated: Vec<(String, String)> = Vec::with_capacity(missing.len());
+            for chunk in missing.chunks(12) {
+                let mut masked_lines = Vec::with_capacity(chunk.len());
+                let mut token_lists = Vec::with_capacity(chunk.len());
+                for line in chunk {
+                    let (masked, tokens) = mask_protected_tokens(line);
+                    masked_lines.push(masked.replace('\n', " "));
+                    token_lists.push(tokens);
+                }
+
+                let joined = masked_lines.join("\n");
+                match self.provider.translate(&joined, &src_lang, dst_lang) {
+                    Ok(batch_out) => {
+                        let split_lines: Vec<&str> = batch_out.split('\n').collect();
+                        if split_lines.len() == chunk.len() {
+                            for ((orig, translated_line), tokens) in
+                                chunk.iter().zip(split_lines).zip(token_lists)
+                            {
+                                let restored = restore_protected_tokens(translated_line, tokens);
+                                newly_translated.push(((*orig).clone(), restored));
+                            }
+                            continue;
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            locale = %locale,
+                            error = %err,
+                            "Batch auto-translation failed; falling back to per-phrase warmup"
+                        );
+                    }
+                }
+
+                // Fallback: translate each phrase in this chunk individually if line count differed.
+                for orig in chunk {
+                    if let Ok(translated) =
+                        self.auto_translate_preserving_tokens(orig, &src_lang, dst_lang)
+                    {
+                        newly_translated.push(((*orig).clone(), translated));
+                    }
+                }
+            }
+
+            if !newly_translated.is_empty() {
+                self.cache_batch_and_persist(&locale, &newly_translated);
+            }
+        }
+    }
+
     /// **Zero-key automatic translation**: pass plain text directly (e.g. `"WELCOME!"`) and the
     /// player's Minecraft client locale (e.g. `Some("pt_br")`).
     ///
-    /// - If `enabled == false`, returns `text` immediately.
-    /// - If `locale` matches `fallback_locale`, returns `text` immediately.
-    /// - If cached in memory or `lang/<locale>.toml`, returns cached translation in 0ms.
-    /// - Otherwise, automatically translates via the configured provider, caches in memory,
-    ///   and persists to `lang/<locale>.toml`!
+    /// - Instant **0ms** lookup from memory/disk cache.
+    /// - Never blocks the calling thread unless `block_on_cache_miss = true`; on a cache miss,
+    ///   returns the original text immediately and translates + caches in a background thread.
     #[must_use]
     pub fn tr_text(&self, locale: Option<&str>, text: &str) -> String {
         if !self.config.enabled || text.is_empty() {
@@ -567,7 +680,6 @@ impl Translator {
         }
         let requested = self.resolve_locale(locale);
 
-        // If already cached/overridden in requested locale, return immediately.
         if let Some(found) = self.lookup_locale(&requested, text) {
             return found;
         }
@@ -579,18 +691,22 @@ impl Translator {
         }
 
         if self.config.auto_translate && self.provider.provider_name() != "none" {
-            match self.auto_translate_preserving_tokens(text, src_lang, dst_lang) {
-                Ok(translated) => {
-                    self.cache_and_persist(&requested, text, &translated);
-                    return translated;
+            if self.config.block_on_cache_miss {
+                match self.auto_translate_preserving_tokens(text, src_lang, dst_lang) {
+                    Ok(translated) => {
+                        self.cache_and_persist(&requested, text, &translated);
+                        return translated;
+                    }
+                    Err(err) => {
+                        warn!(
+                            locale = %requested,
+                            error = %err,
+                            "Auto-translation failed; returning original text"
+                        );
+                    }
                 }
-                Err(err) => {
-                    warn!(
-                        locale = %requested,
-                        error = %err,
-                        "Auto-translation failed; returning original text"
-                    );
-                }
+            } else {
+                self.spawn_background_translate(requested, text.to_string(), text.to_string());
             }
         }
 
@@ -693,6 +809,35 @@ impl Translator {
         None
     }
 
+    fn spawn_background_translate(&self, locale: String, cache_key: String, source_text: String) {
+        let dedup_key = (locale.clone(), cache_key.clone());
+        {
+            let mut flight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !flight.insert(dedup_key.clone()) {
+                return;
+            }
+        }
+
+        let translator = self.clone();
+        std::thread::spawn(move || {
+            let src_lang = base_language(&translator.config.fallback_locale);
+            let dst_lang = base_language(&locale);
+            if let Ok(translated) =
+                translator.auto_translate_preserving_tokens(&source_text, src_lang, dst_lang)
+            {
+                translator.cache_and_persist(&locale, &cache_key, &translated);
+            }
+            let mut flight = translator
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            flight.remove(&dedup_key);
+        });
+    }
+
     fn auto_translate_preserving_tokens(
         &self,
         text: &str,
@@ -700,12 +845,25 @@ impl Translator {
         dst_lang: &str,
     ) -> Result<String, I18nError> {
         let (masked, tokens) = mask_protected_tokens(text);
-        let mut translated = self.provider.translate(&masked, src_lang, dst_lang)?;
-        for (idx, original) in tokens.into_iter().enumerate() {
-            let sentinel = format!("VPH{idx}X");
-            translated = translated.replace(&sentinel, &original);
+        let translated = self.provider.translate(&masked, src_lang, dst_lang)?;
+        Ok(restore_protected_tokens(&translated, tokens))
+    }
+
+    fn cache_batch_and_persist(&self, locale: &str, entries: &[(String, String)]) {
+        let snapshot = {
+            let mut catalogs = self
+                .catalogs
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let table = catalogs.entry(locale.to_string()).or_default();
+            for (k, v) in entries {
+                table.insert(k.clone(), v.clone());
+            }
+            table.clone()
+        };
+        if let Err(err) = self.save_locale_file(locale, &snapshot) {
+            warn!(locale = %locale, error = %err, "Failed to persist auto-translated locale file");
         }
-        Ok(translated)
     }
 
     fn cache_and_persist(&self, locale: &str, key: &str, value: &str) {
@@ -804,6 +962,15 @@ fn mask_protected_tokens(input: &str) -> (String, Vec<String>) {
     (out, tokens)
 }
 
+fn restore_protected_tokens(translated: &str, tokens: Vec<String>) -> String {
+    let mut out = translated.to_string();
+    for (idx, original) in tokens.into_iter().enumerate() {
+        let sentinel = format!("VPH{idx}X");
+        out = out.replace(&sentinel, &original);
+    }
+    out
+}
+
 fn url_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 2);
     for byte in input.bytes() {
@@ -875,6 +1042,8 @@ mod tests {
             endpoint: None,
             api_key: None,
             timeout_ms: 3000,
+            preload_locales: vec!["pt_br".to_string()],
+            block_on_cache_miss: true,
         };
         let provider = Arc::new(MockProvider {
             calls: AtomicUsize::new(0),
