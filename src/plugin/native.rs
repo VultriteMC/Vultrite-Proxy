@@ -97,10 +97,11 @@ impl PluginLoader for NativePluginLoader {
             });
         }
 
-        // 2. Read ABI-safe `METADATA` (zero heap allocation across DLL boundary)
+        // 2. Read ABI-safe `PROXY_METADATA` (for universal Proxy+Server plugins) or `METADATA`
         let metadata: PluginMetadata = unsafe {
             let sym = library
-                .get::<*const NativePluginMetadata>(b"METADATA\0")
+                .get::<*const NativePluginMetadata>(b"PROXY_METADATA\0")
+                .or_else(|_| library.get::<*const NativePluginMetadata>(b"METADATA\0"))
                 .map_err(|_| LoaderError::MetadataMissing)?;
             (**sym).into()
         };
