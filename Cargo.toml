@@ -30,6 +30,7 @@ rand = "0.9"
 libloading = { version = "0.9", default-features = false, features = ["std"] }
 wasmtime = { version = "51.0.0", default-features = false, features = ["runtime", "cranelift", "std"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 
 [profile.release]
 opt-level = 3

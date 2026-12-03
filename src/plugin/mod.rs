@@ -129,6 +129,25 @@ impl PluginContext {
         crate::db::Database::connect(config, &folder)
     }
 
+    /// Opens an optional plugin translator configured via [`crate::i18n::I18nConfig`].
+    pub fn open_i18n(
+        &self,
+        config: &crate::i18n::I18nConfig,
+    ) -> Result<crate::i18n::Translator, crate::i18n::I18nError> {
+        let folder = self.data_folder();
+        crate::i18n::Translator::open(config, &folder)
+    }
+
+    /// Opens an optional plugin translator with a custom [`crate::i18n::TranslationProvider`] backend.
+    pub fn open_i18n_with_provider(
+        &self,
+        config: &crate::i18n::I18nConfig,
+        provider: Arc<dyn crate::i18n::TranslationProvider>,
+    ) -> Result<crate::i18n::Translator, crate::i18n::I18nError> {
+        let folder = self.data_folder();
+        crate::i18n::Translator::with_provider(config, &folder, provider)
+    }
+
     /// Read-only access to the proxy configuration.
     pub fn config(&self) -> &ProxyConfig {
         &self.config
