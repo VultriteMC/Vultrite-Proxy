@@ -120,6 +120,15 @@ impl PluginContext {
         self.data_folder.clone()
     }
 
+    /// Opens a database configured via [`crate::db::DatabaseConfig`] (defaults to SQLite inside the plugin data folder).
+    pub fn open_database(
+        &self,
+        config: &crate::db::DatabaseConfig,
+    ) -> Result<crate::db::Database, crate::db::DbError> {
+        let folder = self.data_folder();
+        crate::db::Database::connect(config, &folder)
+    }
+
     /// Read-only access to the proxy configuration.
     pub fn config(&self) -> &ProxyConfig {
         &self.config
