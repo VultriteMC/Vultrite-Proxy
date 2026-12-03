@@ -82,8 +82,9 @@ pub struct I18nConfig {
     pub api_key: Option<String>,
     /// HTTP timeout in milliseconds for automatic translation calls (default: `3000`).
     pub timeout_ms: u64,
-    /// Locales to pre-translate in batch in the background on plugin startup
-    /// (e.g. `["pt_br", "es_es"]`) so every player gets instant 0ms translations.
+    /// Locales to pre-translate in batch in the background on plugin startup.
+    /// Use `["all"]` (default) to pre-generate caches for ALL Minecraft languages,
+    /// or list specific locales like `["pt_br", "es_es", "fr_fr"]`.
     #[serde(default = "default_preload_locales")]
     pub preload_locales: Vec<String>,
     /// When `false` (default), runtime cache misses NEVER block the game thread —
@@ -92,8 +93,41 @@ pub struct I18nConfig {
     pub block_on_cache_miss: bool,
 }
 
+/// All base languages supported by Minecraft clients (covers 100% of regional variants like
+/// `pt_br`/`pt_pt` -> `pt`, `es_es`/`es_mx`/`es_ar` -> `es`, `fr_fr`/`fr_ca` -> `fr`, etc.).
+pub const ALL_MINECRAFT_LOCALES: &[&str] = &[
+    "af", "ar", "az", "be", "bg", "bn", "bs", "ca", "cs", "cy", "da", "de",
+    "el", "es", "et", "eu", "fa", "fi", "fil", "fr", "ga", "gl", "he", "hi",
+    "hr", "hu", "hy", "id", "is", "it", "ja", "ka", "kk", "kn", "ko", "lt",
+    "lv", "mk", "mn", "ms", "mt", "nl", "no", "pl", "pt", "ro", "ru", "sk",
+    "sl", "sq", "sr", "sv", "ta", "th", "tr", "uk", "vi", "zh_cn", "zh_tw",
+];
+
 fn default_preload_locales() -> Vec<String> {
-    vec!["pt_br".to_string(), "es_es".to_string()]
+    vec!["all".to_string()]
+}
+
+fn expand_preload_locales(configured: &[String]) -> Vec<String> {
+    if configured
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case("all") || s.trim() == "*")
+    {
+        ALL_MINECRAFT_LOCALES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    } else {
+        configured.to_vec()
+    }
+}
+
+fn provider_lang_code(locale: &str) -> &str {
+    match locale {
+        "zh_cn" | "zh_sg" => "zh-CN",
+        "zh_tw" | "zh_hk" => "zh-TW",
+        "fil" | "fil_ph" | "tl_ph" => "tl",
+        _ => base_language(locale),
+    }
 }
 
 impl Default for I18nConfig {
@@ -582,13 +616,13 @@ impl Translator {
         }
         let translator = self.clone();
         let owned_phrases: Vec<String> = phrases.iter().map(|s| (*s).to_string()).collect();
-        let locales = self.config.preload_locales.clone();
+        let locales = expand_preload_locales(&self.config.preload_locales);
         std::thread::spawn(move || {
             translator.warm_up_locales_sync(&locales, &owned_phrases);
         });
     }
 
-    /// Synchronously pre-translates missing `phrases` for `locales` in batches and persists
+    /// Synchronously pre-translates missing `phrases` for `locales` in parallel batches and persists
     /// them to `<lang_dir>/<locale>.toml`.
     pub fn warm_up_locales_sync(&self, locales: &[String], phrases: &[String]) {
         if !self.config.enabled
@@ -597,15 +631,35 @@ impl Translator {
         {
             return;
         }
-        let src_lang = base_language(&self.config.fallback_locale).to_string();
+        let expanded = expand_preload_locales(locales);
+        let worker_count = expanded.len().clamp(1, 4);
+        let chunk_size = expanded.len().div_ceil(worker_count);
+        let mut handles = Vec::with_capacity(worker_count);
+
+        for slice in expanded.chunks(chunk_size) {
+            let translator = self.clone();
+            let batch_locales: Vec<String> = slice.to_vec();
+            let batch_phrases: Vec<String> = phrases.to_vec();
+            handles.push(std::thread::spawn(move || {
+                translator.warm_up_chunk(&batch_locales, &batch_phrases);
+            }));
+        }
+
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+
+    fn warm_up_chunk(&self, locales: &[String], phrases: &[String]) {
+        let src_lang = provider_lang_code(&self.config.fallback_locale).to_string();
 
         for raw_locale in locales {
             let locale = normalize_locale(raw_locale);
             if locale.is_empty() {
                 continue;
             }
-            let dst_lang = base_language(&locale);
-            if dst_lang == src_lang {
+            let dst_lang = provider_lang_code(&locale);
+            if dst_lang.eq_ignore_ascii_case(&src_lang) {
                 continue;
             }
 
