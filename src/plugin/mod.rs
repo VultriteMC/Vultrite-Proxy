@@ -268,7 +268,13 @@ impl PluginManager {
             }
         };
 
+        info!(
+            "Loading plugins from '{}'...",
+            self.plugins_dir.display()
+        );
+        let all_started = std::time::Instant::now();
         let mut loaded_count = 0usize;
+        let mut failed_count = 0usize;
         for entry in entries.flatten() {
             let path = entry.path();
             if !path.is_file() {
@@ -280,19 +286,32 @@ impl PluginManager {
 
             match loader.load(&path) {
                 Ok((instance, metadata, loader_data)) => {
+                    info!(
+                        "[{}] Loading {} v{} ({})...",
+                        metadata.name,
+                        metadata.name,
+                        metadata.version,
+                        loader.runtime_name()
+                    );
                     let ctx = PluginContext {
                         plugin_name: metadata.name.clone(),
                         data_folder: self.plugins_dir.join(&metadata.name),
                         config: Arc::clone(&self.config),
                         events: Arc::clone(&self.events),
                     };
+                    info!(
+                        "[{}] Enabling {} v{}...",
+                        metadata.name, metadata.name, metadata.version
+                    );
+                    let started = std::time::Instant::now();
                     match instance.on_load(&ctx) {
                         Ok(()) => {
                             info!(
-                                plugin = %metadata.name,
-                                version = %metadata.version,
-                                runtime = loader.runtime_name(),
-                                "Loaded proxy plugin"
+                                "[{}] Enabled {} v{} ({}ms)",
+                                metadata.name,
+                                metadata.name,
+                                metadata.version,
+                                started.elapsed().as_millis()
                             );
                             self.plugins
                                 .write()
@@ -307,9 +326,10 @@ impl PluginManager {
                         }
                         Err(err) => {
                             error!(
-                                plugin = %metadata.name,
-                                "Plugin on_load failed: {err}"
+                                "[{}] Failed to enable {} v{}: {err}",
+                                metadata.name, metadata.name, metadata.version
                             );
+                            failed_count += 1;
                         }
                     }
                 }
@@ -318,13 +338,14 @@ impl PluginManager {
                         file = %path.display(),
                         "Failed to load proxy plugin: {err}"
                     );
+                    failed_count += 1;
                 }
             }
         }
 
         info!(
-            "Loaded {loaded_count} proxy plugin(s) from '{}'",
-            self.plugins_dir.display()
+            "Plugins initialized: {loaded_count} enabled, {failed_count} failed ({}ms).",
+            all_started.elapsed().as_millis()
         );
     }
 

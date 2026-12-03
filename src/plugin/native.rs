@@ -75,6 +75,8 @@ pub struct ProxyPluginHostApi {
     ),
     pub pre_connect_set_target: extern "C" fn(ev: *mut c_void, target: *const u8, target_len: usize),
     pub register_callbacks: extern "C" fn(ctx: *const c_void, callbacks: ProxyPluginCallbacks),
+    /// `level`: 0=INFO, 1=WARN, 2=ERROR
+    pub log_message: extern "C" fn(ctx: *const c_void, level: u8, msg: *const u8, msg_len: usize),
 }
 
 // SAFETY: Host API holds static function pointers and an opaque Box<PluginContext> pointer.
@@ -102,6 +104,21 @@ extern "C" fn host_get_data_folder(ctx: *const c_void, out_buf: *mut u8, out_cap
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, n);
     }
     n
+}
+
+extern "C" fn host_log_message(ctx: *const c_void, level: u8, msg: *const u8, msg_len: usize) {
+    let text = unsafe { str_from_raw(msg, msg_len) };
+    let plugin_name = if ctx.is_null() {
+        "Plugin"
+    } else {
+        let ctx = unsafe { &*(ctx.cast::<PluginContext>()) };
+        ctx.plugin_name()
+    };
+    match level {
+        1 => tracing::warn!("[{plugin_name}] {text}"),
+        2 => tracing::error!("[{plugin_name}] {text}"),
+        _ => tracing::info!("[{plugin_name}] {text}"),
+    }
 }
 
 extern "C" fn host_pre_login_cancel(ev: *mut c_void, reason: *const u8, reason_len: usize) {
@@ -207,6 +224,7 @@ impl ProxyPlugin for NativeCAbiPluginBridge {
             pre_login_add_property: host_pre_login_add_property,
             pre_connect_set_target: host_pre_connect_set_target,
             register_callbacks: host_register_callbacks,
+            log_message: host_log_message,
         };
         let code = (self.init_fn)(api);
         if code == 0 {
