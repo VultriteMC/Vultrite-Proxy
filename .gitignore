@@ -1,0 +1,8 @@
+**/target
+**/*.rs.bk
+proxy.toml
+*.log
+plugins/*.dll
+plugins/*.so
+plugins/*.dylib
+plugins/vLogin/

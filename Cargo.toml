@@ -1,0 +1,38 @@
+[package]
+name = "vultrite-proxy"
+version = "0.0.1"
+edition = "2024"
+description = "High-performance, secure Velocity-compatible Minecraft proxy written in Rust for Vultrite."
+license = "GPL-3.0"
+
+[lib]
+name = "vultrite_proxy"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vultrite-proxy"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+mimalloc = { version = "0.1", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+hmac = "0.12"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v3", "v4", "serde"] }
+dashmap = "6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+thiserror = "2"
+rand = "0.9"
+libloading = { version = "0.9", default-features = false, features = ["std"] }
+wasmtime = { version = "51.0.0", default-features = false, features = ["runtime", "cranelift", "std"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"
+codegen-units = 16
+panic = "abort"
