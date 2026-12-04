@@ -243,7 +243,7 @@ pub async fn handle_client(mut client: TcpStream, peer: SocketAddr, state: Arc<P
     let Some((backend_name, mut backend)) = backend_conn else {
         let _ = send_login_disconnect(
             &mut client,
-            "§cCould not connect to any Vultrite backend server.",
+            "§cUnable to connect to a server. Please try again later.",
         )
         .await;
         return;
