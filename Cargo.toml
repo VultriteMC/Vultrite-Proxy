@@ -24,7 +24,9 @@ sha2 = "0.10"
 uuid = { version = "1", features = ["v3", "v4", "serde"] }
 dashmap = "6"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "ansi", "time"] }
+time = { version = "0.3", features = ["local-offset", "formatting", "macros"] }
+rustyline = { version = "19.0.0", default-features = false, features = ["with-file-history"] }
 thiserror = "2"
 rand = "0.9"
 libloading = { version = "0.9", default-features = false, features = ["std"] }

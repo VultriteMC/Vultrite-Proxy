@@ -5,7 +5,7 @@ use tokio::net::TcpListener;
 use tokio::signal;
 use tracing::{error, info, warn};
 use vultrite_proxy::config::ProxyConfig;
-use vultrite_proxy::console::{handle_console_command, spawn_console_reader};
+use vultrite_proxy::console::{handle_console_command, init_logger_and_editor, spawn_console_reader};
 use vultrite_proxy::plugin::PluginManager;
 use vultrite_proxy::proxy::{ProxyState, handle_client};
 use vultrite_proxy::security::ConnectionGuard;
@@ -15,12 +15,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    let console_editor = init_logger_and_editor();
 
     let start = std::time::Instant::now();
     info!(
@@ -81,7 +76,7 @@ async fn main() {
         start.elapsed().as_millis()
     );
 
-    let mut console_rx = spawn_console_reader();
+    let mut console_rx = spawn_console_reader(console_editor);
 
     loop {
         tokio::select! {

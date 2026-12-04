@@ -58,7 +58,7 @@ impl Default for PluginsConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ProxyConfig {
-    /// Address and port the proxy listens on (Velocity default: `0.0.0.0:25577`).
+    /// Address and port the proxy listens on (default: `0.0.0.0:25565`).
     pub bind_address: String,
     /// MOTD displayed in the Minecraft server list.
     pub motd: String,
@@ -83,10 +83,10 @@ pub struct ProxyConfig {
 impl Default for ProxyConfig {
     fn default() -> Self {
         let mut servers = HashMap::new();
-        servers.insert("lobby".to_string(), "127.0.0.1:25565".to_string());
+        servers.insert("lobby".to_string(), "127.0.0.1:25566".to_string());
 
         Self {
-            bind_address: "0.0.0.0:25577".to_string(),
+            bind_address: "0.0.0.0:25565".to_string(),
             motd: "§5§lVultrite Network §7- §fPowered by Vultrite Proxy".to_string(),
             max_players: 10000,
             forwarding_mode: ForwardingMode::Modern,
