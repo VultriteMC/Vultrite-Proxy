@@ -57,6 +57,7 @@ pub struct ProxyPluginCallbacks {
         ),
     >,
     pub on_player_disconnect: Option<extern "C" fn(username: *const u8, username_len: usize)>,
+    pub on_console_command: Option<extern "C" fn(cmd: *const u8, cmd_len: usize) -> u8>,
 }
 
 /// Pure C-ABI host vtable passed from `vultrite-proxy.exe` into `proxy_plugin_init`.
@@ -199,6 +200,10 @@ extern "C" fn host_register_callbacks(ctx: *const c_void, callbacks: ProxyPlugin
         ctx.on_player_disconnect(EventPriority::Normal, move |ev| {
             cb(ev.username.as_ptr(), ev.username.len());
         });
+    }
+
+    if let Some(cb) = callbacks.on_console_command {
+        ctx.on_console_command(move |cmd| cb(cmd.as_ptr(), cmd.len()) != 0);
     }
 }
 

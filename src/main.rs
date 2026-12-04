@@ -5,6 +5,7 @@ use tokio::net::TcpListener;
 use tokio::signal;
 use tracing::{error, info, warn};
 use vultrite_proxy::config::ProxyConfig;
+use vultrite_proxy::console::{handle_console_command, spawn_console_reader};
 use vultrite_proxy::plugin::PluginManager;
 use vultrite_proxy::proxy::{ProxyState, handle_client};
 use vultrite_proxy::security::ConnectionGuard;
@@ -75,10 +76,12 @@ async fn main() {
     });
 
     info!(
-        "Vultrite Proxy listening on {} (started in {}ms)",
+        "Vultrite Proxy listening on {} (started in {}ms). Type 'help' for console commands.",
         config.bind_address,
         start.elapsed().as_millis()
     );
+
+    let mut console_rx = spawn_console_reader();
 
     loop {
         tokio::select! {
@@ -86,6 +89,12 @@ async fn main() {
                 info!("Shutting down Vultrite Proxy...");
                 plugin_manager.unload_all();
                 break;
+            }
+            Some(line) = console_rx.recv() => {
+                if handle_console_command(&line, &config, &plugin_manager, &state) {
+                    plugin_manager.unload_all();
+                    break;
+                }
             }
             accepted = listener.accept() => {
                 match accepted {

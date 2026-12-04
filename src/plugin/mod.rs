@@ -81,6 +81,7 @@ type DisconnectHandler = (
     EventPriority,
     Arc<dyn Fn(&PlayerDisconnectEvent) + Send + Sync>,
 );
+type ConsoleCommandHandler = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 #[derive(Default)]
 struct EventRegistry {
@@ -89,6 +90,7 @@ struct EventRegistry {
     server_pre_connect: Vec<PreConnectHandler>,
     player_connected: Vec<ConnectedHandler>,
     player_disconnect: Vec<DisconnectHandler>,
+    console_commands: Vec<ConsoleCommandHandler>,
 }
 
 struct LoadedPlugin {
@@ -129,23 +131,16 @@ impl PluginContext {
         crate::db::Database::connect(config, &folder)
     }
 
-    /// Opens an optional plugin translator configured via [`crate::i18n::I18nConfig`].
-    pub fn open_i18n(
-        &self,
-        config: &crate::i18n::I18nConfig,
-    ) -> Result<crate::i18n::Translator, crate::i18n::I18nError> {
-        let folder = self.data_folder();
-        crate::i18n::Translator::open(config, &folder)
-    }
-
-    /// Opens an optional plugin translator with a custom [`crate::i18n::TranslationProvider`] backend.
-    pub fn open_i18n_with_provider(
-        &self,
-        config: &crate::i18n::I18nConfig,
-        provider: Arc<dyn crate::i18n::TranslationProvider>,
-    ) -> Result<crate::i18n::Translator, crate::i18n::I18nError> {
-        let folder = self.data_folder();
-        crate::i18n::Translator::with_provider(config, &folder, provider)
+    /// Registers a console command handler (Velocity-style). Return `true` if handled.
+    pub fn on_console_command<F>(&self, handler: F)
+    where
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+    {
+        let mut reg = self
+            .events
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.console_commands.push(Arc::new(handler));
     }
 
     /// Read-only access to the proxy configuration.
@@ -381,6 +376,34 @@ impl PluginManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .map(|p| (p.metadata.clone(), p.runtime))
+            .collect()
+    }
+
+    /// Dispatches a raw console command line to registered plugin handlers.
+    /// Returns `true` if any plugin handled the command.
+    pub fn dispatch_console_command(&self, command_line: &str) -> bool {
+        let handlers: Vec<ConsoleCommandHandler> = {
+            let reg = self
+                .events
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reg.console_commands.clone()
+        };
+        for handler in handlers {
+            if handler(command_line) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns metadata of all currently loaded plugins `(name, version, runtime)`.
+    pub fn loaded_plugins_info(&self) -> Vec<(String, String, &'static str)> {
+        self.plugins
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|p| (p.metadata.name.clone(), p.metadata.version.clone(), p.runtime))
             .collect()
     }
 
