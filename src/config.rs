@@ -57,6 +57,30 @@ impl Default for PluginsConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
+pub struct BedrockProxyConfig {
+    /// Whether the Bedrock Edition UDP proxy listener is enabled.
+    pub enabled: bool,
+    /// UDP address and port the proxy listens on for Bedrock clients (default: `0.0.0.0:19132`).
+    pub bind_address: String,
+    /// Backend Bedrock UDP server address (default: `127.0.0.1:19133`).
+    pub backend_address: String,
+    /// Idle session timeout in seconds before releasing a client's upstream UDP socket.
+    pub session_timeout_secs: u64,
+}
+
+impl Default for BedrockProxyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bind_address: "0.0.0.0:19132".to_string(),
+            backend_address: "127.0.0.1:19133".to_string(),
+            session_timeout_secs: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct ProxyConfig {
     /// Address and port the proxy listens on (default: `0.0.0.0:25565`).
     pub bind_address: String,
@@ -78,6 +102,8 @@ pub struct ProxyConfig {
     pub security: SecurityConfig,
     /// Native & WASM plugin loader settings.
     pub plugins: PluginsConfig,
+    /// Bedrock Edition UDP proxy settings (RakNet / NetherNet passthrough).
+    pub bedrock: BedrockProxyConfig,
 }
 
 impl Default for ProxyConfig {
@@ -96,6 +122,7 @@ impl Default for ProxyConfig {
             forced_hosts: HashMap::new(),
             security: SecurityConfig::default(),
             plugins: PluginsConfig::default(),
+            bedrock: BedrockProxyConfig::default(),
         }
     }
 }

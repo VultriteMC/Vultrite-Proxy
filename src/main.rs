@@ -4,6 +4,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::signal;
 use tracing::{error, info, warn};
+use vultrite_proxy::bedrock::spawn_bedrock_proxy;
 use vultrite_proxy::config::ProxyConfig;
 use vultrite_proxy::console::{handle_console_command, init_logger_and_editor, spawn_console_reader};
 use vultrite_proxy::plugin::PluginManager;
@@ -56,6 +57,10 @@ async fn main() {
             std::process::exit(1);
         }
     };
+
+    if let Err(err) = spawn_bedrock_proxy(config.bedrock.clone()).await {
+        warn!("{err}");
+    }
 
     let guard = ConnectionGuard::new(config.security.clone());
     let state = ProxyState::new(Arc::clone(&config), Arc::clone(&plugin_manager));
