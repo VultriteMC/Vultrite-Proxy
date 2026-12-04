@@ -75,15 +75,12 @@ impl Completer for ProxyCommandCompleter {
         let parts: Vec<&str> = without_slash.split_whitespace().collect();
         let ends_with_space = prefix.ends_with(' ');
 
-        if parts.first().is_some_and(|p| p.eq_ignore_ascii_case("vlogin"))
+        if parts
+            .first()
+            .is_some_and(|p| p.eq_ignore_ascii_case("vlogin"))
             && ((parts.len() == 1 && ends_with_space) || (parts.len() == 2 && !ends_with_space))
         {
-            let needle = if ends_with_space {
-                ""
-            } else {
-                parts[1]
-            }
-            .to_ascii_lowercase();
+            let needle = if ends_with_space { "" } else { parts[1] }.to_ascii_lowercase();
             let start = if ends_with_space {
                 pos
             } else {
@@ -195,10 +192,9 @@ pub fn init_logger_and_editor() -> Option<ProxyEditor> {
         match Editor::with_config(cfg) {
             Ok(mut rl) => {
                 rl.set_helper(Some(ProxyCommandCompleter));
-                let p = rl
-                    .create_external_printer()
-                    .ok()
-                    .map(|ep| Arc::new(Mutex::new(Box::new(ep) as Box<dyn ExternalPrinter + Send>)));
+                let p = rl.create_external_printer().ok().map(|ep| {
+                    Arc::new(Mutex::new(Box::new(ep) as Box<dyn ExternalPrinter + Send>))
+                });
                 (Some(rl), p)
             }
             Err(_) => (None, None),
@@ -305,7 +301,9 @@ pub fn handle_console_command(
             info!("  plugins           - List loaded proxy plugins");
             info!("  servers | glist   - Show backend servers and online player count");
             info!("  end | stop        - Gracefully shut down the proxy");
-            info!("  <plugin command>  - Forwarded to loaded proxy plugins (e.g. vlogin, unregister)");
+            info!(
+                "  <plugin command>  - Forwarded to loaded proxy plugins (e.g. vlogin, unregister)"
+            );
         }
         "plugins" | "pl" => {
             let list = plugin_manager.loaded_plugins_info();
@@ -327,7 +325,11 @@ pub fn handle_console_command(
                 config.servers.len()
             );
             for (name, addr) in &config.servers {
-                info!("  - {name} -> {addr}");
+                info!(
+                    "  - {name} -> Java: {} | Bedrock: {}",
+                    addr.java().unwrap_or("disabled"),
+                    addr.bedrock().unwrap_or("disabled")
+                );
             }
         }
         _ => {

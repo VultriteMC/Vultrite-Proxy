@@ -6,7 +6,9 @@ use tokio::signal;
 use tracing::{error, info, warn};
 use vultrite_proxy::bedrock::spawn_bedrock_proxy;
 use vultrite_proxy::config::ProxyConfig;
-use vultrite_proxy::console::{handle_console_command, init_logger_and_editor, spawn_console_reader};
+use vultrite_proxy::console::{
+    handle_console_command, init_logger_and_editor, spawn_console_reader,
+};
 use vultrite_proxy::plugin::PluginManager;
 use vultrite_proxy::proxy::{ProxyState, handle_client};
 use vultrite_proxy::security::ConnectionGuard;
@@ -58,8 +60,15 @@ async fn main() {
         }
     };
 
-    if let Err(err) = spawn_bedrock_proxy(config.bedrock.clone()).await {
-        warn!("{err}");
+    if config.bedrock.enabled {
+        let result = match config.bedrock_backend() {
+            Ok(address) => spawn_bedrock_proxy(config.bedrock.clone(), address).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = result {
+            error!("Bedrock configuration/startup error: {err}");
+            std::process::exit(1);
+        }
     }
 
     let guard = ConnectionGuard::new(config.security.clone());

@@ -49,7 +49,9 @@ fn load_server_icon() -> Option<String> {
             .and_then(|p| p.parent().map(|d| d.join("server-icon.png")))
             .unwrap_or_default(),
     ];
-    let path = candidates.into_iter().find(|p| !p.as_os_str().is_empty() && p.is_file())?;
+    let path = candidates
+        .into_iter()
+        .find(|p| !p.as_os_str().is_empty() && p.is_file())?;
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
         Err(err) => {
@@ -85,8 +87,16 @@ fn encode_base64(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
-        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
         out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
@@ -192,16 +202,25 @@ pub async fn handle_client(mut client: TcpStream, peer: SocketAddr, state: Arc<P
         cancelled: false,
         kick_reason: "§cCould not route to backend server.".to_string(),
     };
-    state.plugin_manager.fire_server_pre_connect(&mut pre_connect);
+    state
+        .plugin_manager
+        .fire_server_pre_connect(&mut pre_connect);
     if pre_connect.cancelled {
         let _ = send_login_disconnect(&mut client, &pre_connect.kick_reason).await;
         return;
     }
     if pre_connect.target_server != default_target
-        && let Some(override_addr) = state.config.servers.get(&pre_connect.target_server)
+        && let Some(override_addr) = state
+            .config
+            .servers
+            .get(&pre_connect.target_server)
+            .and_then(crate::config::ServerConfig::java)
     {
         targets.retain(|(name, _)| name != &pre_connect.target_server);
-        targets.insert(0, (pre_connect.target_server.clone(), override_addr.clone()));
+        targets.insert(
+            0,
+            (pre_connect.target_server.clone(), override_addr.to_string()),
+        );
     }
 
     let mut backend_conn: Option<(String, TcpStream)> = None;
@@ -266,11 +285,13 @@ pub async fn handle_client(mut client: TcpStream, peer: SocketAddr, state: Arc<P
                     let props: Vec<crate::forwarding::GameProfileProperty> = pre_login
                         .forwarding_properties
                         .iter()
-                        .map(|(name, value, signature)| crate::forwarding::GameProfileProperty {
-                            name: name.clone(),
-                            value: value.clone(),
-                            signature: signature.clone(),
-                        })
+                        .map(
+                            |(name, value, signature)| crate::forwarding::GameProfileProperty {
+                                name: name.clone(),
+                                value: value.clone(),
+                                signature: signature.clone(),
+                            },
+                        )
                         .collect();
                     match build_velocity_forwarding_data(
                         &state.config.forwarding_secret,

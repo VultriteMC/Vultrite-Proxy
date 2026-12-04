@@ -30,13 +30,16 @@ fn parse_port(addr: &str) -> Option<u16> {
 }
 
 /// Starts both the Bedrock NetherNet TCP signaling proxy and UDP (ICE/RakNet) proxy on `config.bind_address`.
-pub async fn spawn_bedrock_proxy(config: BedrockProxyConfig) -> Result<(), String> {
+pub async fn spawn_bedrock_proxy(
+    config: BedrockProxyConfig,
+    backend_address: String,
+) -> Result<(), String> {
     if !config.enabled {
         return Ok(());
     }
 
     let proxy_port = parse_port(&config.bind_address);
-    let backend_port = parse_port(&config.backend_address);
+    let backend_port = parse_port(&backend_address);
 
     // 1. Bind NetherNet HTTP Signaling (TCP) on the same bind_address (e.g. 0.0.0.0:19132)
     let tcp_listener = TcpListener::bind(&config.bind_address).await.map_err(|e| {
@@ -45,7 +48,7 @@ pub async fn spawn_bedrock_proxy(config: BedrockProxyConfig) -> Result<(), Strin
             config.bind_address
         )
     })?;
-    let tcp_backend = config.backend_address.clone();
+    let tcp_backend = backend_address.clone();
 
     info!(
         "Bedrock NetherNet TCP signaling proxy listening on {} -> {}",
@@ -70,7 +73,7 @@ pub async fn spawn_bedrock_proxy(config: BedrockProxyConfig) -> Result<(), Strin
             .await
             .map_err(|e| format!("Failed to bind Bedrock UDP {}: {e}", config.bind_address))?,
     );
-    let udp_backend = config.backend_address.clone();
+    let udp_backend = backend_address;
     let timeout_secs = config.session_timeout_secs.max(15);
 
     info!(
@@ -190,7 +193,8 @@ async fn handle_nethernet_tcp(
 
     // Read single HTTP/1.x signaling request from client and forward to backend.
     let mut req_buf = vec![0u8; 65_536];
-    let Ok(Ok(req_n)) = tokio::time::timeout(Duration::from_secs(10), client.read(&mut req_buf)).await
+    let Ok(Ok(req_n)) =
+        tokio::time::timeout(Duration::from_secs(10), client.read(&mut req_buf)).await
     else {
         return;
     };
