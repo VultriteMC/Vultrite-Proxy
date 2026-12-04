@@ -24,16 +24,84 @@ pub struct ProxyState {
     pub config: Arc<ProxyConfig>,
     pub plugin_manager: Arc<PluginManager>,
     pub online_players: AtomicUsize,
+    pub favicon: Option<String>,
 }
 
 impl ProxyState {
     pub fn new(config: Arc<ProxyConfig>, plugin_manager: Arc<PluginManager>) -> Arc<Self> {
+        let favicon = load_server_icon();
         Arc::new(Self {
             config,
             plugin_manager,
             online_players: AtomicUsize::new(0),
+            favicon,
         })
     }
+}
+
+/// Loads `server-icon.png` from the working directory (or next to the executable),
+/// validating PNG format and exact 64x64 dimensions (transparent backgrounds supported).
+fn load_server_icon() -> Option<String> {
+    let candidates = [
+        std::path::PathBuf::from("server-icon.png"),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("server-icon.png")))
+            .unwrap_or_default(),
+    ];
+    let path = candidates.into_iter().find(|p| !p.as_os_str().is_empty() && p.is_file())?;
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(err) => {
+            warn!("Failed to read '{}': {err}", path.display());
+            return None;
+        }
+    };
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || &bytes[0..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
+        warn!(
+            "Invalid '{}': file must be a valid PNG image (64x64).",
+            path.display()
+        );
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width != 64 || height != 64 {
+        warn!(
+            "Invalid '{}': resolution is {}x{}, must be 64x64 pixels.",
+            path.display(),
+            width,
+            height
+        );
+        return None;
+    }
+    info!("Loaded server-icon.png (64x64 PNG).");
+    Some(format!("data:image/png;base64,{}", encode_base64(&bytes)))
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 struct PlayerCountGuard {
@@ -318,7 +386,7 @@ async fn handle_status(
     };
     state.plugin_manager.fire_proxy_ping(&mut ping_event);
 
-    let status_json = serde_json::json!({
+    let mut status_val = serde_json::json!({
         "version": {
             "name": ping_event.version_name,
             "protocol": ping_event.protocol_version
@@ -331,8 +399,11 @@ async fn handle_status(
         "description": {
             "text": ping_event.motd
         }
-    })
-    .to_string();
+    });
+    if let Some(ref fav) = state.favicon {
+        status_val["favicon"] = serde_json::Value::String(fav.clone());
+    }
+    let status_json = status_val.to_string();
 
     let mut payload = Vec::with_capacity(status_json.len() + 5);
     write_string(&status_json, &mut payload);
