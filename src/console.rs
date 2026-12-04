@@ -1,17 +1,137 @@
 //! Interactive console and logger for Vultrite Proxy — matching Vultrite Server's
-//! `rustyline` `$ ` prompt, `ExternalPrinter`, command history, and clean `HH:MM:SS  INFO ...` output.
+//! `rustyline` `$ ` prompt, TAB autocomplete, inline hints, `ExternalPrinter`, command history,
+//! and clean `HH:MM:SS  INFO ...` output.
 
 use crate::config::ProxyConfig;
 use crate::plugin::PluginManager;
 use crate::proxy::ProxyState;
+use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;
-use rustyline::{DefaultEditor, ExternalPrinter};
+use rustyline::highlight::Highlighter;
+use rustyline::hint::Hinter;
+use rustyline::history::FileHistory;
+use rustyline::validate::Validator;
+use rustyline::{Context as RlContext, Editor, ExternalPrinter, Helper};
+use std::borrow::Cow;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 use tracing_subscriber::fmt::MakeWriter;
+
+const ROOT_COMMANDS: &[&str] = &[
+    "help",
+    "plugins",
+    "servers",
+    "glist",
+    "end",
+    "stop",
+    "vlogin",
+    "unregister",
+];
+
+const VLOGIN_SUBCOMMANDS: &[&str] = &[
+    "reload",
+    "list",
+    "stats",
+    "info",
+    "unregister",
+    "changepassword",
+];
+
+/// TAB-completer & inline hinter for the Vultrite Proxy console (mirrors `VultriteCommandCompleter`).
+pub struct ProxyCommandCompleter;
+
+impl Completer for ProxyCommandCompleter {
+    type Candidate = Pair;
+
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _ctx: &RlContext<'_>,
+    ) -> rustyline::Result<(usize, Vec<Pair>)> {
+        let prefix = &line[..pos];
+        let trimmed = prefix.trim_start();
+        let leading_ws = prefix.len() - trimmed.len();
+        let has_slash = trimmed.starts_with('/');
+        let without_slash = trimmed.strip_prefix('/').unwrap_or(trimmed);
+
+        if !without_slash.contains(' ') {
+            let start = leading_ws + usize::from(has_slash);
+            let needle = without_slash.to_ascii_lowercase();
+            let candidates = ROOT_COMMANDS
+                .iter()
+                .filter(|c| c.starts_with(&needle))
+                .map(|c| Pair {
+                    display: (*c).to_string(),
+                    replacement: (*c).to_string(),
+                })
+                .collect();
+            return Ok((start, candidates));
+        }
+
+        let parts: Vec<&str> = without_slash.split_whitespace().collect();
+        let ends_with_space = prefix.ends_with(' ');
+
+        if parts.first().is_some_and(|p| p.eq_ignore_ascii_case("vlogin"))
+            && ((parts.len() == 1 && ends_with_space) || (parts.len() == 2 && !ends_with_space))
+        {
+            let needle = if ends_with_space {
+                ""
+            } else {
+                parts[1]
+            }
+            .to_ascii_lowercase();
+            let start = if ends_with_space {
+                pos
+            } else {
+                pos - parts[1].len()
+            };
+            let candidates = VLOGIN_SUBCOMMANDS
+                .iter()
+                .filter(|c| c.starts_with(&needle))
+                .map(|c| Pair {
+                    display: (*c).to_string(),
+                    replacement: (*c).to_string(),
+                })
+                .collect();
+            return Ok((start, candidates));
+        }
+
+        Ok((pos, Vec::new()))
+    }
+}
+
+impl Hinter for ProxyCommandCompleter {
+    type Hint = String;
+
+    fn hint(&self, line: &str, pos: usize, ctx: &RlContext<'_>) -> Option<Self::Hint> {
+        if pos < line.len() || line.trim().is_empty() {
+            return None;
+        }
+        let (start, candidates) = self.complete(line, pos, ctx).ok()?;
+        let first = candidates.first()?;
+        let typed = &line[start..pos];
+        first
+            .replacement
+            .strip_prefix(typed)
+            .filter(|rest| !rest.is_empty())
+            .map(ToString::to_string)
+    }
+}
+
+impl Highlighter for ProxyCommandCompleter {
+    fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
+        Cow::Owned(format!("\x1b[90m{hint}\x1b[0m"))
+    }
+}
+
+impl Validator for ProxyCommandCompleter {}
+impl Helper for ProxyCommandCompleter {}
+
+pub type ProxyEditor = Editor<ProxyCommandCompleter, FileHistory>;
 
 #[derive(Clone)]
 struct ConsoleMakeWriter {
@@ -65,12 +185,16 @@ impl<'a> MakeWriter<'a> for ConsoleMakeWriter {
 }
 
 /// Initializes the Vultrite Server-style logger (`HH:MM:SS  INFO ...`) and returns an optional
-/// `rustyline::DefaultEditor` when stdin is an interactive TTY.
-pub fn init_logger_and_editor() -> Option<DefaultEditor> {
+/// `rustyline` editor with TAB autocomplete when stdin is an interactive TTY.
+pub fn init_logger_and_editor() -> Option<ProxyEditor> {
     let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
     let (editor, printer) = if is_tty {
-        match DefaultEditor::new() {
+        let cfg = rustyline::Config::builder()
+            .completion_type(rustyline::CompletionType::List)
+            .build();
+        match Editor::with_config(cfg) {
             Ok(mut rl) => {
+                rl.set_helper(Some(ProxyCommandCompleter));
                 let p = rl
                     .create_external_printer()
                     .ok()
@@ -101,8 +225,8 @@ pub fn init_logger_and_editor() -> Option<DefaultEditor> {
     editor
 }
 
-/// Spawns the console reader thread (using `rustyline` with `$ ` prompt when TTY, or plain stdin otherwise).
-pub fn spawn_console_reader(editor: Option<DefaultEditor>) -> mpsc::UnboundedReceiver<String> {
+/// Spawns the console reader thread (using `rustyline` with `$ ` prompt + TAB autocomplete when TTY).
+pub fn spawn_console_reader(editor: Option<ProxyEditor>) -> mpsc::UnboundedReceiver<String> {
     let (tx, rx) = mpsc::unbounded_channel();
     std::thread::Builder::new()
         .name("vultrite-proxy-console".to_string())
