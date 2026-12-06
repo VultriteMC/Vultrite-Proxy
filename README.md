@@ -58,4 +58,15 @@ session_timeout_secs = 60
 
 Java usa `forced_hosts` e `try_order`, ignorando servidores sem endereço Java. Bedrock seleciona o primeiro endereço Bedrock em `try_order` ao iniciar, usando o mesmo destino para TCP signaling e UDP. O encaminhamento Bedrock atual não oferece fallback de sessão, roteamento por domínio nem troca de servidor durante a conexão. Cadastrar vários destinos permite escolher o destino inicial alterando `try_order` e reiniciando o proxy.
 
+No backend Vultrite, anuncie o IP público do proxy e a porta UDP que o jogador usa. Isso também vale quando o proxy e o backend usam portas diferentes. O proxy encaminha a resposta de sinalização completa, incluindo o endereço anunciado pelo backend.
+
+```toml
+# vultrite.toml do backend
+[networking.nethernet]
+external_ip = "203.0.113.7"
+external_port = 19132
+```
+
+Use o IP público real no lugar do IP de exemplo e libere a porta Bedrock do proxy em TCP e UDP.
+
 O formato antigo `[servers] lobby = "host:porta"` continua aceito como Java. O antigo `[bedrock].backend_address` é usado apenas quando nenhum servidor em `try_order` possui endereço Bedrock. Se Bedrock estiver habilitado sem destino, a inicialização falha com uma mensagem de configuração.

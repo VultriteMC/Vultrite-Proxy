@@ -1,6 +1,5 @@
 //! Full Minecraft Bedrock Edition proxy supporting BOTH:
-//! 1. **NetherNet HTTP Signaling (TCP)** — `GET /v1/ping`, `POST /v1/join/{network_id}` (WebRTC SDP),
-//!    automatically rewriting backend ICE candidate ports to the proxy's public UDP port when needed.
+//! 1. **NetherNet HTTP Signaling (TCP)** — transparent relay of status and WebRTC SDP.
 //! 2. **NetherNet ICE / RakNet (UDP)** — per-client bidirectional UDP session forwarding with idle reaper.
 
 use crate::config::BedrockProxyConfig;
@@ -9,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tracing::{info, warn};
 
@@ -25,10 +24,6 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn parse_port(addr: &str) -> Option<u16> {
-    addr.rsplit(':').next()?.parse::<u16>().ok()
-}
-
 /// Starts both the Bedrock NetherNet TCP signaling proxy and UDP (ICE/RakNet) proxy on `config.bind_address`.
 pub async fn spawn_bedrock_proxy(
     config: BedrockProxyConfig,
@@ -38,22 +33,21 @@ pub async fn spawn_bedrock_proxy(
         return Ok(());
     }
 
-    let proxy_port = parse_port(&config.bind_address);
-    let backend_port = parse_port(&backend_address);
-
-    // 1. Bind NetherNet HTTP Signaling (TCP) on the same bind_address (e.g. 0.0.0.0:19132)
     let tcp_listener = TcpListener::bind(&config.bind_address).await.map_err(|e| {
         format!(
             "Failed to bind Bedrock NetherNet TCP {}: {e}",
             config.bind_address
         )
     })?;
+    let listen_addr = tcp_listener.local_addr().map_err(|e| e.to_string())?;
+    let udp_listener = Arc::new(
+        UdpSocket::bind(listen_addr)
+            .await
+            .map_err(|e| format!("Failed to bind Bedrock UDP {listen_addr}: {e}"))?,
+    );
     let tcp_backend = backend_address.clone();
 
-    info!(
-        "Bedrock NetherNet TCP signaling proxy listening on {} -> {}",
-        config.bind_address, tcp_backend
-    );
+    info!("Bedrock NetherNet TCP signaling proxy listening on {listen_addr} -> {tcp_backend}");
 
     tokio::spawn(async move {
         loop {
@@ -62,23 +56,17 @@ pub async fn spawn_bedrock_proxy(
             };
             let backend_addr = tcp_backend.clone();
             tokio::spawn(async move {
-                handle_nethernet_tcp(client, &backend_addr, proxy_port, backend_port).await;
+                handle_nethernet_tcp(client, &backend_addr).await;
             });
         }
     });
 
-    // 2. Bind Bedrock UDP (NetherNet WebRTC ICE + RakNet) on bind_address (e.g. 0.0.0.0:19132)
-    let udp_listener = Arc::new(
-        UdpSocket::bind(&config.bind_address)
-            .await
-            .map_err(|e| format!("Failed to bind Bedrock UDP {}: {e}", config.bind_address))?,
-    );
     let udp_backend = backend_address;
     let timeout_secs = config.session_timeout_secs.max(15);
 
     info!(
         "Bedrock UDP (ICE/RakNet) proxy listening on {} -> {}",
-        config.bind_address, udp_backend
+        listen_addr, udp_backend
     );
 
     let sessions: Arc<DashMap<SocketAddr, BedrockSession>> = Arc::new(DashMap::new());
@@ -164,91 +152,69 @@ pub async fn spawn_bedrock_proxy(
     Ok(())
 }
 
-/// Forwards a Bedrock NetherNet HTTP signaling TCP connection to the backend server.
-/// When the proxy and backend use different ports (e.g. `19132` -> `19133`), rewrites
-/// SDP ICE candidate ports in the HTTP response body so Bedrock clients send ICE UDP
-/// traffic to the proxy's UDP port.
-async fn handle_nethernet_tcp(
-    mut client: TcpStream,
-    backend_addr: &str,
-    proxy_port: Option<u16>,
-    backend_port: Option<u16>,
-) {
+// The backend advertises the public UDP endpoint in its SDP answer.
+async fn handle_nethernet_tcp(mut client: TcpStream, backend_addr: &str) {
     let _ = client.set_nodelay(true);
-    let Ok(mut backend) = TcpStream::connect(backend_addr).await else {
-        warn!("Bedrock NetherNet TCP backend '{backend_addr}' unreachable");
-        return;
-    };
+    let mut backend =
+        match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(backend_addr)).await
+        {
+            Ok(Ok(backend)) => backend,
+            Ok(Err(error)) => {
+                warn!(%error, "Bedrock NetherNet TCP backend '{backend_addr}' unreachable");
+                return;
+            }
+            Err(_) => {
+                warn!("Timed out connecting to Bedrock NetherNet TCP backend '{backend_addr}'");
+                return;
+            }
+        };
     let _ = backend.set_nodelay(true);
-
-    // If proxy and backend share the exact same port (e.g. different hosts), raw passthrough suffices.
-    let (Some(p_port), Some(b_port)) = (proxy_port, backend_port) else {
-        let _ = copy_bidirectional(&mut client, &mut backend).await;
-        return;
-    };
-    if p_port == b_port {
-        let _ = copy_bidirectional(&mut client, &mut backend).await;
-        return;
+    if let Err(error) = copy_bidirectional(&mut client, &mut backend).await {
+        tracing::debug!(%error, "Bedrock NetherNet TCP relay closed");
     }
-
-    // Read single HTTP/1.x signaling request from client and forward to backend.
-    let mut req_buf = vec![0u8; 65_536];
-    let Ok(Ok(req_n)) =
-        tokio::time::timeout(Duration::from_secs(10), client.read(&mut req_buf)).await
-    else {
-        return;
-    };
-    if req_n == 0 {
-        return;
-    }
-    if backend.write_all(&req_buf[..req_n]).await.is_err() {
-        return;
-    }
-    let _ = backend.shutdown().await;
-
-    // Read full HTTP response from backend so we can rewrite SDP ICE candidate port & Content-Length.
-    let mut resp_buf = Vec::with_capacity(8192);
-    if tokio::time::timeout(Duration::from_secs(10), backend.read_to_end(&mut resp_buf))
-        .await
-        .is_err()
-        || resp_buf.is_empty()
-    {
-        return;
-    }
-
-    let rewritten = rewrite_http_sdp_port(&resp_buf, b_port, p_port);
-    let _ = client.write_all(&rewritten).await;
 }
 
-fn rewrite_http_sdp_port(raw: &[u8], backend_port: u16, proxy_port: u16) -> Vec<u8> {
-    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return raw.to_vec();
-    };
-    let headers_raw = String::from_utf8_lossy(&raw[..split]);
-    let body_raw = String::from_utf8_lossy(&raw[split + 4..]);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let old_tok = format!(" {backend_port} typ ");
-    let new_tok = format!(" {proxy_port} typ ");
-    if !body_raw.contains(&old_tok) {
-        return raw.to_vec();
+    #[tokio::test]
+    async fn relays_fragmented_nethernet_signaling_without_half_closing() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_addr = proxy.local_addr().unwrap();
+            let backend_addr = backend.local_addr().unwrap().to_string();
+            let relay = tokio::spawn(async move {
+                let (client, _) = proxy.accept().await.unwrap();
+                handle_nethernet_tcp(client, &backend_addr).await;
+            });
+
+            let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+            let (mut server, _) = backend.accept().await.unwrap();
+            let headers =
+                b"POST /v1/join/1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\n";
+            client.write_all(headers).await.unwrap();
+            let mut received_headers = vec![0; headers.len()];
+            server.read_exact(&mut received_headers).await.unwrap();
+            assert_eq!(received_headers.as_slice(), headers);
+
+            client.write_all(b"offer").await.unwrap();
+            let mut body = [0; 5];
+            server.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, b"offer");
+
+            let response = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nanswer";
+            server.write_all(response).await.unwrap();
+            let mut received_response = vec![0; response.len()];
+            client.read_exact(&mut received_response).await.unwrap();
+            assert_eq!(received_response.as_slice(), response);
+            drop(server);
+            drop(client);
+            relay.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
-
-    let new_body = body_raw.replace(&old_tok, &new_tok);
-    let mut new_headers = String::with_capacity(headers_raw.len() + 32);
-    for (idx, line) in headers_raw.split("\r\n").enumerate() {
-        if idx > 0 {
-            new_headers.push_str("\r\n");
-        }
-        if line.to_ascii_lowercase().starts_with("content-length:") {
-            new_headers.push_str(&format!("content-length: {}", new_body.len()));
-        } else {
-            new_headers.push_str(line);
-        }
-    }
-
-    let mut out = Vec::with_capacity(new_headers.len() + 4 + new_body.len());
-    out.extend_from_slice(new_headers.as_bytes());
-    out.extend_from_slice(b"\r\n\r\n");
-    out.extend_from_slice(new_body.as_bytes());
-    out
 }
