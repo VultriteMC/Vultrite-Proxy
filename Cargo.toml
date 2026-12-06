@@ -23,6 +23,9 @@ hmac = "0.12"
 sha2 = "0.10"
 uuid = { version = "1", features = ["v3", "v4", "serde"] }
 dashmap = "6"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "ansi", "time"] }
 time = { version = "0.3", features = ["local-offset", "formatting", "macros"] }
