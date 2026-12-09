@@ -1,0 +1,119 @@
+name: Build Vultrite Proxy packages
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to include in archive names
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ matrix.target }}-cargo-packages-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ matrix.target }}-cargo-packages-
+
+      - name: Setup Zig for musl
+        if: endsWith(matrix.target, '-musl')
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: '0.15.2'
+
+      - name: Install cargo-zigbuild
+        if: endsWith(matrix.target, '-musl')
+        run: cargo install cargo-zigbuild --version 0.24.1 --locked
+
+      - name: Build Vultrite Proxy
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          $buildCommand = 'build'
+          if ($env:TARGET.EndsWith('-musl')) {
+            $buildCommand = 'zigbuild'
+            $env:RUSTFLAGS = '-C target-feature=+crt-static'
+          }
+          cargo $buildCommand --locked --release --target $env:TARGET --bin vultrite-proxy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package the executable
+        id: package
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          $archiveBase = "vultrite-proxy-$env:TARGET"
+          if ($env:RELEASE_TAG) {
+            $tag = $env:RELEASE_TAG -creplace '[^A-Za-z0-9._+-]', '-'
+            $archiveBase = "vultrite-proxy-$tag-$env:TARGET"
+          }
+          $binaryDir = "target/$env:TARGET/release"
+          $dist = (New-Item -ItemType Directory -Path dist -Force).FullName
+          if ($IsWindows) {
+            $executable = 'vultrite-proxy.exe'
+            $archive = Join-Path $dist "$archiveBase.zip"
+            Compress-Archive -LiteralPath "$binaryDir/$executable" -DestinationPath $archive
+          } else {
+            $executable = 'vultrite-proxy'
+            $archive = Join-Path $dist "$archiveBase.tar.gz"
+            tar -czf $archive -C $binaryDir $executable
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          "archive=$archive" >> $env:GITHUB_OUTPUT
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: vultrite-proxy-${{ matrix.target }}
+          path: ${{ steps.package.outputs.archive }}
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
